@@ -9,7 +9,6 @@ module.exports = (robot) => {
   require('./lib/branchlabel-plugin')(robot)
   require('./lib/addlabel-plugin')(robot)
   require('./lib/ref-issue-plugin')(robot)
-  // [ML] missing? require('./lib/close_PR')(robot)
   // require('./lib/docs_integrate')(robot)
   require('./lib/docs_integrate')(robot)
   require('./lib/extpr-plugin')(robot)

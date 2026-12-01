@@ -113,5 +113,5 @@ a comment which includes this line:
 As part of a [GSoC project](https://github.com/civicrm/probot-civicrm/pull/4) by @kartik1000, the bot can do a few other special tricks:
 
 * Adding a comment `/label [add|remove],[label-name]` will add/remove labels to the issue
-* Referencing a Gitlab issue under `dev/xx` will make the bot add a comment to the issue (this might be missing some configurations)
-* When a PR is merged, it will close the associated Gitlab issue (same as above)
+* Referencing a GitLab work item under `dev/*` (e.g. `dev/core#1234` or `https://lab.civicrm.org/dev/core/-/work_items/1234`) in a PR title, description, or commit message posts a link to the PR on the GitLab issue and ensures the PR description links to the GitLab work item
+* Merging a PR with a closing keyword (`Fixes`, `Closes`, or `Resolves`) referencing a `dev/*` GitLab work item in the PR title, description, or commit messages automatically closes the GitLab work item
