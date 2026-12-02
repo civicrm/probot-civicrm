@@ -6,7 +6,8 @@ const {
   extractReferences,
   extractClosingReferences,
   updatePrBodyLinks,
-  hasPrUrl
+  hasPrUrl,
+  isMergePr
 } = refIssuePlugin
 
 function makePrPayload (action, overrides = {}) {
@@ -126,6 +127,12 @@ describe('ref-issue-plugin helpers', () => {
   test('matches exact PR URL without prefix false positives', () => {
     expect(hasPrUrl('Opened https://github.com/civicrm/civicrm-core/pull/38353', 'https://github.com/civicrm/civicrm-core/pull/38353')).toBe(true)
     expect(hasPrUrl('Opened https://github.com/civicrm/civicrm-core/pull/38353', 'https://github.com/civicrm/civicrm-core/pull/383')).toBe(false)
+  })
+
+  test('detects PRs containing merged PR commits without false positives on normal PRs', () => {
+    expect(isMergePr(['dev/core#6816 - Unschedule Mailing', 'Merge pull request #38381 from eileenmcnaughton/6957'])).toBe(true)
+    expect(isMergePr(['Fix contact merge query\n\nFixes dev/core#1234'])).toBe(false)
+    expect(isMergePr([])).toBe(false)
   })
 })
 
@@ -370,5 +377,45 @@ describe('ref-issue-plugin webhook integration', () => {
     })
 
     expect(alreadyClosedScope.isDone()).toBe(true)
+  })
+
+  test('PR #38393 scenario: ignores merge PRs on open and merge', async () => {
+    github.pulls.listCommits.mockResolvedValue({
+      data: [
+        { commit: { message: 'dev/core#6816 - Unschedule Mailing' } },
+        { commit: { message: 'Merge pull request #38381 from eileenmcnaughton/6957' } }
+      ]
+    })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('opened', {
+        pull_request: {
+          number: 38393,
+          title: 'Merge 6.21 to master',
+          body: 'Forward merge with conflict fixes',
+          head: { ref: 'merge-6.21' },
+          base: { ref: 'master' }
+        }
+      })
+    })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('closed', {
+        pull_request: {
+          number: 38393,
+          title: 'Merge 6.21 to master',
+          body: 'Fixes dev/core#6816',
+          merged: true,
+          head: { ref: 'merge-6.21' },
+          base: { ref: 'master' }
+        }
+      })
+    })
+
+    expect(github.pulls.listCommits).toHaveBeenCalledTimes(2)
+    expect(github.pulls.update).not.toHaveBeenCalled()
+    expect(github.issues.createComment).not.toHaveBeenCalled()
   })
 })
