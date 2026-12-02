@@ -7,7 +7,11 @@ const {
   extractClosingReferences,
   updatePrBodyLinks,
   hasPrUrl,
-  isMergePr
+  isMergePr,
+  resolveTargetVersionFromXml,
+  compareVersions,
+  shouldUpdateMilestone,
+  extractPortedPrNumbers
 } = refIssuePlugin
 
 function makePrPayload (action, overrides = {}) {
@@ -65,15 +69,17 @@ describe('ref-issue-plugin helpers', () => {
       'Fix fresh CiviCRM installations.\n\nRelated CiviCRM work item: https://lab.civicrm.org/dev/core/-/work_items/6974'
     ], gitlabUrl)).toEqual([])
 
-    // PR #38353 style: markdown link after Fixes, raw shorthand after Fixes, bare URL after Closes, comma/and list
+    // PR #38353 style: markdown link after Fixes, Fixes issue:, raw shorthand, bare URL after Closes, comma/and list
     const closing = extractClosingReferences([
       'Fixes [dev/core#6974](https://lab.civicrm.org/dev/core/-/work_items/6974) by always putting backticks around sql names.',
+      'Fixes issue: [dev/core#6945](https://lab.civicrm.org/dev/core/-/work_items/6945)',
       'Closes: https://lab.civicrm.org/dev/backdrop/-/issues/19',
       'Resolves dev/mail#10, dev/report#20 and dev/event#30'
     ], gitlabUrl)
 
     expect(closing.map(r => r.key)).toEqual([
       'dev/core#6974',
+      'dev/core#6945',
       'dev/backdrop#19',
       'dev/mail#10',
       'dev/report#20',
@@ -133,6 +139,34 @@ describe('ref-issue-plugin helpers', () => {
     expect(isMergePr(['dev/core#6816 - Unschedule Mailing', 'Merge pull request #38381 from eileenmcnaughton/6957'])).toBe(true)
     expect(isMergePr(['Fix contact merge query\n\nFixes dev/core#1234'])).toBe(false)
     expect(isMergePr([])).toBe(false)
+  })
+
+  test('computes upcoming release version from xml/version.xml and compares milestones', () => {
+    expect(resolveTargetVersionFromXml('<version><version_no>6.22.alpha1</version_no><releaseDate>(unreleased)</releaseDate></version>')).toBe('6.22.0')
+    expect(resolveTargetVersionFromXml('<version><version_no>6.21.beta1</version_no><releaseDate>(unreleased)</releaseDate></version>')).toBe('6.21.0')
+    expect(resolveTargetVersionFromXml('<version><version_no>6.20.3</version_no><releaseDate>2026-12-01</releaseDate></version>')).toBe('6.20.4')
+    expect(resolveTargetVersionFromXml('<version><version_no>6.20.0</version_no><releaseDate>(unreleased)</releaseDate></version>')).toBe('6.20.0')
+
+    expect(compareVersions('6.20.4', '6.21.0')).toBeLessThan(0)
+    expect(compareVersions('6.22.0', '6.20.4')).toBeGreaterThan(0)
+    expect(compareVersions('6.21.0', '6.21.0')).toBe(0)
+
+    expect(shouldUpdateMilestone({ state: 'opened', milestone: null }, '6.22.0')).toBe(true)
+    expect(shouldUpdateMilestone({ state: 'closed', milestone: { title: '6.21.0' } }, '6.20.4')).toBe(true)
+    expect(shouldUpdateMilestone({ state: 'closed', milestone: { title: '6.20.4' } }, '6.22.0')).toBe(false)
+    expect(shouldUpdateMilestone({ state: 'closed', milestone: { title: '6.21.0' } }, '6.21.0')).toBe(false)
+  })
+
+  test('extracts source PR numbers from /port and manual backport descriptions', () => {
+    expect(extractPortedPrNumbers(
+      { number: 38161, title: 'Port: "Fix query" to 6.20', body: 'Port of #38159 to 6.20.' },
+      { owner: 'civicrm', repo: 'civicrm-core' }
+    )).toEqual([38159])
+
+    expect(extractPortedPrNumbers(
+      { number: 38379, title: '[6.20] Fix upgrade SQL', body: 'port https://github.com/civicrm/civicrm-core/pull/38378' },
+      { owner: 'civicrm', repo: 'civicrm-core' }
+    )).toEqual([38378])
   })
 })
 
@@ -417,5 +451,116 @@ describe('ref-issue-plugin webhook integration', () => {
     expect(github.pulls.listCommits).toHaveBeenCalledTimes(2)
     expect(github.pulls.update).not.toHaveBeenCalled()
     expect(github.issues.createComment).not.toHaveBeenCalled()
+  })
+
+  test('sets milestone on close and updates to earlier milestone when backport PR merges', async () => {
+    const encodeXml = xml => Buffer.from(xml, 'utf8').toString('base64')
+    github.repos = {
+      getContent: jest.fn(({ ref }) => {
+        if (ref === '6.21') {
+          return Promise.resolve({
+            data: { content: encodeXml('<version><version_no>6.21.beta1</version_no><releaseDate>(unreleased)</releaseDate></version>') }
+          })
+        }
+        if (ref === '6.20') {
+          return Promise.resolve({
+            data: { content: encodeXml('<version><version_no>6.20.3</version_no><releaseDate>2026-12-01</releaseDate></version>') }
+          })
+        }
+        if (ref === 'master') {
+          return Promise.resolve({
+            data: { content: encodeXml('<version><version_no>6.22.alpha1</version_no><releaseDate>(unreleased)</releaseDate></version>') }
+          })
+        }
+        return Promise.reject(new Error('Unknown ref'))
+      })
+    }
+    github.pulls.get = jest.fn().mockResolvedValue({
+      data: {
+        number: 38159,
+        title: 'dev/core#6945 - Fix relative date query on MariaDB 12.3',
+        body: 'Fixes issue: [dev/core#6945](https://lab.civicrm.org/dev/core/-/work_items/6945)'
+      }
+    })
+
+    // 1. Merge PR #38159 into 6.21 -> closes dev/core#6945 with existing milestone 6.21.0 (id 583)
+    const firstMergeScope = nock('https://lab.civicrm.org')
+      .get('/api/v4/projects/dev%2Fcore/issues/6945')
+      .reply(200, { iid: 6945, state: 'opened', milestone: null })
+      .get('/api/v4/projects/dev%2Fcore/milestones')
+      .query({ include_parent_milestones: 'true', title: '6.21.0' })
+      .reply(200, [{ id: 583, title: '6.21.0' }])
+      .post('/api/v4/projects/dev%2Fcore/issues/6945/notes')
+      .reply(201, { id: 100 })
+      .put('/api/v4/projects/dev%2Fcore/issues/6945', body => {
+        expect(body).toEqual({ state_event: 'close', milestone_id: 583 })
+        return true
+      })
+      .reply(200, { iid: 6945, state: 'closed' })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('closed', {
+        pull_request: {
+          number: 38159,
+          title: 'dev/core#6945 - Fix relative date query on MariaDB 12.3',
+          body: 'Fixes issue: [dev/core#6945](https://lab.civicrm.org/dev/core/-/work_items/6945)',
+          merged: true,
+          base: { ref: '6.21' }
+        }
+      })
+    })
+    expect(firstMergeScope.isDone()).toBe(true)
+
+    // 2. Merge backport PR #38161 ("Port of #38159 to 6.20.") into 6.20 -> creates 6.20.4 milestone and updates milestone to 6.20.4
+    const backportMergeScope = nock('https://lab.civicrm.org')
+      .get('/api/v4/projects/dev%2Fcore/issues/6945')
+      .reply(200, { iid: 6945, state: 'closed', milestone: { id: 583, title: '6.21.0' } })
+      .get('/api/v4/projects/dev%2Fcore/milestones')
+      .query({ include_parent_milestones: 'true', title: '6.20.4' })
+      .reply(200, [])
+      .post('/api/v4/groups/dev/milestones', body => {
+        expect(body).toEqual({ title: '6.20.4' })
+        return true
+      })
+      .reply(201, { id: 610, title: '6.20.4' })
+      .put('/api/v4/projects/dev%2Fcore/issues/6945', body => {
+        expect(body).toEqual({ milestone_id: 610 })
+        return true
+      })
+      .reply(200, { iid: 6945, state: 'closed' })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('closed', {
+        pull_request: {
+          number: 38161,
+          title: 'Port: "dev/core#6945 - Fix relative date query on MariaDB 12.3" to 6.20',
+          body: 'Port of #38159 to 6.20.',
+          merged: true,
+          base: { ref: '6.20' }
+        }
+      })
+    })
+    expect(backportMergeScope.isDone()).toBe(true)
+
+    // 3. Merging a later branch (master -> 6.22.0) does NOT overwrite the earlier 6.20.4 milestone
+    const laterBranchScope = nock('https://lab.civicrm.org')
+      .get('/api/v4/projects/dev%2Fcore/issues/6945')
+      .reply(200, { iid: 6945, state: 'closed', milestone: { id: 610, title: '6.20.4' } })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('closed', {
+        pull_request: {
+          number: 38199,
+          title: 'Follow-up on master',
+          body: 'Fixes dev/core#6945',
+          merged: true,
+          base: { ref: 'master' }
+        }
+      })
+    })
+    expect(laterBranchScope.isDone()).toBe(true)
   })
 })
