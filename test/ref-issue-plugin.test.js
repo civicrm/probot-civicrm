@@ -87,7 +87,7 @@ describe('ref-issue-plugin helpers', () => {
     ])
   })
 
-  test('transforms raw shorthand in PR body into markdown link without appending', () => {
+  test('transforms raw shorthand in PR body into markdown link without breaking closing keyword parsing', () => {
     const validRefs = extractReferences('dev/core#6974', gitlabUrl)
     const input = 'Overview\n---\nFixes dev/core#6974 by quoting SQL names.'
     const output = updatePrBodyLinks(input, validRefs, gitlabUrl)
@@ -95,6 +95,8 @@ describe('ref-issue-plugin helpers', () => {
     expect(output).toBe(
       'Overview\n---\nFixes [dev/core#6974](https://lab.civicrm.org/dev/core/-/work_items/6974) by quoting SQL names.'
     )
+    // Linkified markdown with `[` between `Fixes` and `dev/core#6974` must still parse as closing
+    expect(extractClosingReferences([output], gitlabUrl).map(r => r.key)).toEqual(['dev/core#6974'])
     // Idempotent on second pass
     expect(updatePrBodyLinks(output, validRefs, gitlabUrl)).toBe(output)
   })
@@ -212,7 +214,7 @@ describe('ref-issue-plugin webhook integration', () => {
 
     const openScope = nock('https://lab.civicrm.org')
       .get('/api/v4/projects/dev%2Fcore/issues/6974')
-      .reply(200, { iid: 6974, state: 'opened', description: 'Issue body' })
+      .reply(200, { iid: 6974, state: 'opened', description: 'Issue body', labels: ['sig:bug'] })
       .get('/api/v4/projects/dev%2Fcore/issues/6974/notes')
       .reply(200, [])
       .post('/api/v4/projects/dev%2Fcore/issues/6974/notes', body => {
@@ -222,6 +224,11 @@ describe('ref-issue-plugin webhook integration', () => {
         return true
       })
       .reply(201, { id: 1 })
+      .put('/api/v4/projects/dev%2Fcore/issues/6974', body => {
+        expect(body).toEqual({ add_labels: 'has-pull-request' })
+        return true
+      })
+      .reply(200, { iid: 6974, labels: ['sig:bug', 'has-pull-request'] })
 
     await app.receive({
       name: 'pull_request',
@@ -309,11 +316,16 @@ describe('ref-issue-plugin webhook integration', () => {
   test('transforms raw shorthand in PR body and avoids duplicate comments on subsequent edit', async () => {
     const scope = nock('https://lab.civicrm.org')
       .get('/api/v4/projects/dev%2Fcore/issues/6974')
-      .reply(200, { iid: 6974, state: 'opened', description: '' })
+      .reply(200, { iid: 6974, state: 'opened', description: '', labels: [] })
       .get('/api/v4/projects/dev%2Fcore/issues/6974/notes')
       .reply(200, [])
       .post('/api/v4/projects/dev%2Fcore/issues/6974/notes')
       .reply(201, { id: 10 })
+      .put('/api/v4/projects/dev%2Fcore/issues/6974', body => {
+        expect(body).toEqual({ add_labels: 'has-pull-request' })
+        return true
+      })
+      .reply(200, { iid: 6974, labels: ['has-pull-request'] })
 
     await app.receive({
       name: 'pull_request',
@@ -330,11 +342,11 @@ describe('ref-issue-plugin webhook integration', () => {
       body: 'Fixes [dev/core#6974](https://lab.civicrm.org/dev/core/-/work_items/6974)'
     })
 
-    // Simulate the resulting pull_request.edited webhook after body update
+    // Simulate the resulting pull_request.edited webhook after body update (already has label & note)
     github.pulls.update.mockClear()
     const editScope = nock('https://lab.civicrm.org')
       .get('/api/v4/projects/dev%2Fcore/issues/6974')
-      .reply(200, { iid: 6974, state: 'opened', description: '' })
+      .reply(200, { iid: 6974, state: 'opened', description: '', labels: ['has-pull-request'] })
       .get('/api/v4/projects/dev%2Fcore/issues/6974/notes')
       .reply(200, [
         { body: 'A pull request related to this issue has been opened: [civicrm/civicrm-core#38353](https://github.com/civicrm/civicrm-core/pull/38353) — Install' }
@@ -352,6 +364,30 @@ describe('ref-issue-plugin webhook integration', () => {
 
     expect(editScope.isDone()).toBe(true)
     expect(github.pulls.update).not.toHaveBeenCalled()
+
+    // Now merge using the linkified PR body -> must still parse Fixes [dev/core#6974](...) and close!
+    const closeScope = nock('https://lab.civicrm.org')
+      .get('/api/v4/projects/dev%2Fcore/issues/6974')
+      .reply(200, { iid: 6974, state: 'opened', labels: ['has-pull-request'] })
+      .post('/api/v4/projects/dev%2Fcore/issues/6974/notes')
+      .reply(201, { id: 11 })
+      .put('/api/v4/projects/dev%2Fcore/issues/6974', body => {
+        expect(body).toEqual({ state_event: 'close' })
+        return true
+      })
+      .reply(200, { iid: 6974, state: 'closed' })
+
+    await app.receive({
+      name: 'pull_request',
+      payload: makePrPayload('closed', {
+        pull_request: {
+          body: 'Fixes [dev/core#6974](https://lab.civicrm.org/dev/core/-/work_items/6974)',
+          merged: true
+        }
+      })
+    })
+
+    expect(closeScope.isDone()).toBe(true)
   })
 
   test('appends link to PR body when issue is only referenced in commit message, and closes on merge', async () => {
@@ -366,6 +402,11 @@ describe('ref-issue-plugin webhook integration', () => {
       .reply(200, [])
       .post('/api/v4/projects/dev%2Fcore/issues/6974/notes')
       .reply(201, { id: 11 })
+      .put('/api/v4/projects/dev%2Fcore/issues/6974', body => {
+        expect(body).toEqual({ add_labels: 'has-pull-request' })
+        return true
+      })
+      .reply(200, { iid: 6974, labels: ['has-pull-request'] })
 
     await app.receive({
       name: 'pull_request',
