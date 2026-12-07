@@ -497,7 +497,7 @@ describe('ref-issue-plugin webhook integration', () => {
   test('sets milestone on close and updates to earlier milestone when backport PR merges', async () => {
     const encodeXml = xml => Buffer.from(xml, 'utf8').toString('base64')
     github.repos = {
-      getContent: jest.fn(({ ref }) => {
+      getContents: jest.fn(({ ref }) => {
         if (ref === '6.21') {
           return Promise.resolve({
             data: { content: encodeXml('<version><version_no>6.21.beta1</version_no><releaseDate>(unreleased)</releaseDate></version>') }
